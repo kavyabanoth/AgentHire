@@ -25,6 +25,7 @@ with st.sidebar:
     st.header("Inputs")
     user_id = st.text_input("User ID", value="default_user", help="Namespaces your Career Vault entries in ChromaDB")
     company_name = st.text_input("Company Name", value="the company")
+    candidate_name = st.text_input("Your Name (for the cover letter signature)", value="")
     resume_file = st.file_uploader("Upload Resume", type=["pdf", "docx", "txt"])
     if resume_file is not None:
         st.success(f"✅ Uploaded: {resume_file.name} ({resume_file.size / 1024:.1f} KB)")
@@ -52,7 +53,7 @@ if run_button:
                     tmp_jd.write(jd_text)
                     jd_path = tmp_jd.name
 
-                final_state = run_pipeline(resume_path, jd_path, user_id=user_id, company_name=company_name)
+                final_state = run_pipeline(resume_path, jd_path, user_id=user_id, company_name=company_name, candidate_name=candidate_name)
                 st.session_state["result"] = final_state
                 st.success("Pipeline complete!")
             except Exception as e:
@@ -83,17 +84,27 @@ if "result" in st.session_state:
         col3.metric("Experience", f"{match['experience_score']}%")
         col4.metric("Education", f"{match['education_score']}%")
 
+        partial_names = {s["skill"] for s in match.get("partial_skills", [])}
+
         c1, c2 = st.columns(2)
         with c1:
             st.subheader("✅ Matched Skills")
             for s in match["matched_skills"]:
-                st.write(f"**{s['skill']}**  (score: {s['score']})")
+                how = "found in resume" if s.get("evidence") == "keyword" else "strong semantic match"
+                st.write(f"**{s['skill']}**  (score: {s['score']}, {how})")
         with c2:
             st.subheader("❌ Missing Skills")
             for s in match["missing_skills"]:
-                st.write(f"**{s['skill']}**  (score: {s['score']})")
+                tag = " — related experience only" if s["skill"] in partial_names else ""
+                st.write(f"**{s['skill']}**  (score: {s['score']}){tag}")
 
     with tab2:
+        tg = tailored.get("grounding", {})
+        if tg.get("passed", True):
+            st.success("Grounding check passed: no tools or skills were added beyond your resume.")
+        else:
+            st.warning("Grounding check: these items are not in your resume — review before using: "
+                       + ", ".join(v["term"] for v in tg.get("violations", [])))
         st.subheader("Tailored Summary")
         st.write(tailored.get("summary", ""))
 
@@ -153,6 +164,14 @@ if "result" in st.session_state:
             st.info(s)
 
     with tab4:
+        cg = cover.get("grounding", {})
+        if cg.get("passed", True):
+            note = " (regenerated once to remove unsupported claims)" if cg.get("retried") else ""
+            st.success("Grounding check passed: every tool mentioned is in your resume" + note + ".")
+        else:
+            st.error("Grounding check FAILED: this letter mentions things not in your resume — edit before sending:")
+            for v in cg.get("violations", []):
+                st.write(f"- **{v['term']}**: “{v['sentence']}”")
         st.text_area("Cover Letter", value=cover.get("cover_letter", ""), height=400)
         st.download_button(
             "⬇ Download Cover Letter (.txt)",

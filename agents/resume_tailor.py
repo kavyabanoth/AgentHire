@@ -29,6 +29,11 @@ import json
 from langchain_groq import ChatGroq
 from config import GROQ_API_KEY, LLM_MODEL
 from career_vault.ingest import query_career_vault
+from agents.grounding import (
+    check_tailored_resume,
+    format_feedback,
+    remove_unsupported_skills,
+)
 
 TAILOR_PROMPT = """You are an expert, ethical resume writer. You tailor resumes to
 specific job descriptions WITHOUT ever inventing experience, skills, or
@@ -98,6 +103,19 @@ def _gather_retrieved_context(jd: dict, user_id: str, n_results: int = 3) -> str
     return "\n---\n".join(context_chunks) if context_chunks else "(no additional context retrieved)"
 
 
+def _invoke(llm, prompt: str) -> dict:
+    """Call the LLM and parse its JSON answer."""
+    response = llm.invoke(prompt)
+    content = response.content.strip()
+    if content.startswith("```"):
+        content = content.strip("`")
+        content = content.replace("json\n", "", 1)
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Failed to parse LLM output as JSON: {e}\nRaw output: {content}")
+
+
 def tailor_resume(resume: dict, jd: dict, match_result: dict, user_id: str = "default_user") -> dict:
     retrieved_context = _gather_retrieved_context(jd, user_id)
     missing_skills = [s["skill"] for s in match_result.get("missing_skills", [])]
@@ -117,17 +135,26 @@ def tailor_resume(resume: dict, jd: dict, match_result: dict, user_id: str = "de
         jd_requirements=json.dumps(jd_requirements_summary, indent=2),
         missing_skills=json.dumps(missing_skills),
     )
-    response = llm.invoke(prompt)
+    tailored = _invoke(llm, prompt)
 
-    content = response.content.strip()
-    if content.startswith("```"):
-        content = content.strip("`")
-        content = content.replace("json\n", "", 1)
+    # Grounding check: tailoring may reorder and rephrase, but must not ADD tools.
+    report = check_tailored_resume(tailored, resume, jd)
+    retried = False
+    if not report["passed"]:
+        retried = True
+        tailored = _invoke(llm, prompt + format_feedback(report["violations"]))
+        report = check_tailored_resume(tailored, resume, jd)
+    if not report["passed"]:
+        # Still unsupported after one retry: drop those entries from the skills list
+        # and surface the rest as warnings instead of shipping them silently.
+        tailored = remove_unsupported_skills(tailored, resume, report["violations"])
 
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Failed to parse LLM output as JSON: {e}\nRaw output: {content}")
+    tailored["grounding"] = {
+        "passed": report["passed"],
+        "retried": retried,
+        "violations": report["violations"],
+    }
+    return tailored
 
 
 if __name__ == "__main__":

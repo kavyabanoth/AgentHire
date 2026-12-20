@@ -10,7 +10,8 @@ job description (Phase 2 output), compute:
         "experience_score": float,     # 0-100
         "education_score": float,      # 0-100
         "matched_skills": [{"skill": str, "score": float}],
-        "missing_skills": [{"skill": str, "score": float}],
+        "missing_skills": [{"skill": str, "score": float}],  # everything not matched
+        "partial_skills": [{"skill": str, "score": float}],  # weak/related evidence only
         "verdict": str                 # "High" / "Medium" / "Low" chance
     }
 
@@ -24,7 +25,11 @@ from sentence_transformers.util import cos_sim
 from config import EMBEDDING_MODEL
 
 # Thresholds -- tunable
-SKILL_MATCH_THRESHOLD = 0.40   # combined hybrid score above this = "matched"
+SKILL_MATCH_THRESHOLD = 0.55   # combined score at/above this = "matched"
+PARTIAL_MATCH_THRESHOLD = 0.40 # between this and the match threshold = "partial" (shown, not counted as matched)
+EMBEDDING_ONLY_MATCH = 0.75    # raw cosine needed to count a match with NO keyword evidence
+KEYWORD_MIN_COVERAGE = 0.75    # share of a skill's meaningful words that must appear in the resume
+EMBEDDING_ONLY_CAP = 0.54      # without keyword evidence, a weak embedding score can never reach "matched"
 WEIGHT_SKILLS = 0.55
 WEIGHT_EXPERIENCE = 0.30
 WEIGHT_EDUCATION = 0.15
@@ -44,18 +49,54 @@ def _display_name(skill: str) -> str:
     return re.sub(r"\s*\(.*?\)", "", skill).strip()
 
 
+# Words that describe HOW a skill is held, not WHAT it is. Ignored when matching,
+# so "Familiarity with AI tools" is judged on "AI", not on "familiarity".
+GENERIC_WORDS = {
+    "and", "or", "with", "the", "a", "an", "of", "in", "for", "to",
+    "familiarity", "experience", "knowledge", "proficiency", "understanding",
+    "skills", "skill", "tools", "tool", "ability", "basic", "strong", "using",
+    "working", "work", "hands-on", "e.g", "eg",
+}
+
+
+def _word_in(word: str, text: str) -> bool:
+    """Whole-word (or whole-phrase) match; allows a trailing plural 's'."""
+    return re.search(rf"(?<![a-z0-9]){re.escape(word)}s?(?![a-z0-9])", text) is not None
+
+
+def _alternatives(skill_lower: str) -> list[str]:
+    """Phrases that also prove the skill, e.g. 'Data visualization (Power BI or
+    Tableau)' -> ['power bi', 'tableau']."""
+    alts = []
+    for group in re.findall(r"\((.*?)\)", skill_lower):
+        group = re.sub(r"\b(e\.g\.?|eg|such as|like)\b[,:]?", "", group)
+        alts += [a.strip() for a in re.split(r",|\bor\b|/|\band\b", group) if a.strip()]
+    main = re.sub(r"\s*\(.*?\)", "", skill_lower).strip()
+    if re.search(r"\bor\b|/", main):
+        alts += [a.strip() for a in re.split(r"\bor\b|/", main) if a.strip()]
+    return alts
+
+
 def _keyword_score(skill_text: str, full_text_lower: str) -> float:
-    """Fraction of the skill's meaningful words found (as whole words) in the resume text.
-    Direct substring match of the full phrase scores 1.0."""
-    skill_lower = skill_text.lower()
-    if skill_lower in full_text_lower:
+    """Literal evidence that the skill is in the resume text.
+
+    1.0  the whole skill phrase appears
+    0.85 one of its listed alternatives/examples appears (e.g. 'Claude Code')
+    else the fraction of its meaningful words that appear -- but ONLY if that
+    fraction is at least KEYWORD_MIN_COVERAGE. Partial overlap alone (e.g. the
+    'rest' in 'REST APIs' for the skill 'Rest Assured') is NOT evidence.
+    """
+    skill_lower = skill_text.lower().strip()
+    main = re.sub(r"\s*\(.*?\)", "", skill_lower).strip() or skill_lower
+    if _word_in(main, full_text_lower) or _word_in(skill_lower, full_text_lower):
         return 1.0
-    words = re.findall(r"[a-z0-9\+\#\.]+", skill_lower)
-    words = [w for w in words if w not in {"and", "or", "with", "the", "a", "of", "in", "for"}]
+    if any(_word_in(a, full_text_lower) for a in _alternatives(skill_lower)):
+        return 0.85
+    words = [w for w in re.findall(r"[a-z0-9\+\#\.]+", main) if w not in GENERIC_WORDS]
     if not words:
         return 0.0
-    hits = sum(1 for w in words if re.search(rf"\b{re.escape(w)}\b", full_text_lower))
-    return hits / len(words)
+    coverage = sum(1 for w in words if _word_in(w, full_text_lower)) / len(words)
+    return coverage if coverage >= KEYWORD_MIN_COVERAGE else 0.0
 
 
 def _resume_corpus(resume: dict) -> list[str]:
@@ -109,12 +150,23 @@ def _skill_match_scores(skills: list[str], resume_chunk_embeddings, resume_chunk
         sims = cos_sim(skill_embedding, resume_chunk_embeddings)[0]
         embedding_score = float(sims.max()) if len(sims) > 0 else 0.0
 
-        # Keyword match is the stronger, more reliable signal; embedding fills gaps
-        # for paraphrased/semantically-related but non-literal matches.
-        combined = max(keyword_score, 0.6 * keyword_score + 0.4 * embedding_score, embedding_score * 0.9)
+        # Keyword evidence is the reliable signal. Embeddings only fill in for
+        # genuine paraphrases: without keyword evidence a skill needs a very high
+        # similarity to count as matched; otherwise it is capped below the
+        # "matched" line so it can show up as "partial" but never as a false match.
+        if keyword_score >= KEYWORD_MIN_COVERAGE:
+            combined = max(keyword_score, 0.6 * keyword_score + 0.4 * embedding_score)
+            evidence = "keyword"
+        elif embedding_score >= EMBEDDING_ONLY_MATCH:
+            combined = embedding_score * 0.9
+            evidence = "semantic"
+        else:
+            combined = min(embedding_score * 0.9, EMBEDDING_ONLY_CAP)
+            evidence = "weak"
         results.append({
             "skill": _display_name(skill),
             "score": round(combined, 3),
+            "evidence": evidence,
         })
     return results
 
@@ -145,8 +197,12 @@ def calculate_match_score(resume: dict, jd: dict) -> dict:
 
     matched_skills = [s for s in required_scores + preferred_scores if s["score"] >= SKILL_MATCH_THRESHOLD]
     missing_skills = [s for s in required_scores + preferred_scores if s["score"] < SKILL_MATCH_THRESHOLD]
+    # "missing_skills" stays the full not-matched list on purpose: the tailoring and
+    # cover-letter prompts treat it as "never claim these". "partial" is a display subset.
+    partial_skills = [s for s in missing_skills if s["score"] >= PARTIAL_MATCH_THRESHOLD]
     matched_skills.sort(key=lambda x: -x["score"])
     missing_skills.sort(key=lambda x: -x["score"])
+    partial_skills.sort(key=lambda x: -x["score"])
 
     # Experience score: similarity between JD responsibilities and resume experience/projects text
     responsibilities = jd.get("responsibilities", [])
@@ -193,6 +249,7 @@ def calculate_match_score(resume: dict, jd: dict) -> dict:
         "education_score": round(education_score, 1),
         "matched_skills": matched_skills,
         "missing_skills": missing_skills,
+        "partial_skills": partial_skills,
         "verdict": verdict,
     }
 

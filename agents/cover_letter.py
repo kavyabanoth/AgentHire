@@ -14,9 +14,11 @@ Output: {"cover_letter": str, "key_points_used": [str]}
 """
 
 import json
+import re
 from langchain_groq import ChatGroq
 from config import GROQ_API_KEY, LLM_MODEL
 from career_vault.ingest import query_career_vault
+from agents.grounding import check_cover_letter, format_feedback
 
 COVER_LETTER_PROMPT = """You are an expert cover letter writer. You write concise,
 specific, honest cover letters -- never generic filler, never fabricated experience.
@@ -86,12 +88,32 @@ def _gather_retrieved_context(jd: dict, user_id: str, n_results: int = 3) -> str
     return "\n---\n".join(context_chunks) if context_chunks else "(no additional context retrieved)"
 
 
+def _invoke(llm, prompt: str) -> dict:
+    """Call the LLM and parse its JSON answer."""
+    response = llm.invoke(prompt)
+    content = response.content.strip()
+    if content.startswith("```"):
+        content = content.strip("`").replace("json\n", "", 1)
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Failed to parse LLM output as JSON: {e}\nRaw output: {content}")
+
+
+def _fill_signature(letter: str, candidate_name: str) -> str:
+    """Replace the '[Your Name]' placeholder the LLM leaves at the bottom."""
+    if not candidate_name:
+        return letter
+    return re.sub(r"\[\s*your name\s*\]", candidate_name, letter, flags=re.IGNORECASE)
+
+
 def generate_cover_letter(
     resume: dict,
     jd: dict,
     match_result: dict,
     company_name: str = "your company",
     user_id: str = "default_user",
+    candidate_name: str = "",
 ) -> dict:
     retrieved_context = _gather_retrieved_context(jd, user_id)
 
@@ -108,16 +130,25 @@ def generate_cover_letter(
         matched_skills=json.dumps(matched_skills),
         missing_skills=json.dumps(missing_skills),
     )
-    response = llm.invoke(prompt)
+    result = _invoke(llm, prompt)
 
-    content = response.content.strip()
-    if content.startswith("```"):
-        content = content.strip("`").replace("json\n", "", 1)
+    # Grounding check: the prompt forbids invented experience, but LLMs still slip.
+    # Verify deterministically; if a tool is claimed that the resume doesn't support,
+    # retry once with the exact violations spelled out.
+    report = check_cover_letter(result.get("cover_letter", ""), resume, retrieved_context, jd)
+    retried = False
+    if not report["passed"]:
+        retried = True
+        result = _invoke(llm, prompt + format_feedback(report["violations"]))
+        report = check_cover_letter(result.get("cover_letter", ""), resume, retrieved_context, jd)
 
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Failed to parse LLM output as JSON: {e}\nRaw output: {content}")
+    result["cover_letter"] = _fill_signature(result.get("cover_letter", ""), candidate_name)
+    result["grounding"] = {
+        "passed": report["passed"],
+        "retried": retried,
+        "violations": report["violations"],
+    }
+    return result
 
 
 if __name__ == "__main__":

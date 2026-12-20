@@ -152,3 +152,11 @@ python test_phase7.py "data/resume.pdf" data/sample_jd.txt kavya "Company"  # fu
 ## 📄 License
 
 Built as a final-year academic project.
+
+## Reliability: grounding checks and tests
+
+LLM agents can claim things that are not true. AgentHire verifies its own output instead of trusting the prompt.
+
+- **Grounding verifier** (`agents/grounding.py`): after the tailoring and cover-letter agents run, every tool or skill they mention is checked against the candidate's real resume and retrieved Career Vault context. A claim with no support triggers one regeneration with the exact violations listed; if it still fails, the UI shows a warning instead of hiding it. Sentences that only express learning intent ("I look forward to learning Jira") are allowed.
+- **Stricter skill matching** (`agents/match_score.py`): partial word overlap (the "rest" in "REST APIs" for the skill "Rest Assured") no longer counts as evidence. A skill counts as matched only with literal keyword evidence or a very strong semantic match; weaker embedding similarity is capped below the match line.
+- **Tests** (`tests/`, run in CI): regression tests for both bugs above plus an end-to-end retry test with a fake LLM. Run locally with `python -m pytest -q`.

@@ -48,6 +48,7 @@ class AgentState(TypedDict, total=False):
     jd_path: str
     user_id: str
     company_name: str
+    candidate_name: str
 
     # --- accumulated outputs (filled in by nodes as the graph runs) ---
     resume: dict
@@ -71,32 +72,39 @@ def _log(state: AgentState, message: str) -> list:
 
 def node_parse_resume(state: AgentState) -> dict:
     resume = parse_resume(state["resume_path"])
-    return {"resume": resume, "log": _log(state, f"[1/6] Parsed resume: {state['resume_path']}")}
+    return {"resume": resume, "log": _log(state, f"[1/7] Parsed resume: {state['resume_path']}")}
 
 
 def node_ingest_career_vault(state: AgentState) -> dict:
     result = ingest_resume(state["resume"], user_id=state["user_id"])
-    return {"ingestion_result": result, "log": _log(state, f"[2/6] Ingested {result['ingested_chunks']} chunks into Career Vault")}
+    return {"ingestion_result": result, "log": _log(state, f"[2/7] Ingested {result['ingested_chunks']} chunks into Career Vault")}
 
 
 def node_analyze_jd(state: AgentState) -> dict:
     jd = analyze_job_description_from_file(state["jd_path"])
-    return {"jd": jd, "log": _log(state, f"[3/6] Analyzed JD: {jd.get('role_title', 'Unknown role')}")}
+    return {"jd": jd, "log": _log(state, f"[3/7] Analyzed JD: {jd.get('role_title', 'Unknown role')}")}
 
 
 def node_match_score(state: AgentState) -> dict:
     result = calculate_match_score(state["resume"], state["jd"])
-    return {"match_result": result, "log": _log(state, f"[4/6] Match score: {result['overall_match']}% ({result['verdict']})")}
+    return {"match_result": result, "log": _log(state, f"[4/7] Match score: {result['overall_match']}% ({result['verdict']})")}
 
 
 def node_tailor_resume(state: AgentState) -> dict:
     tailored = tailor_resume(state["resume"], state["jd"], state["match_result"], user_id=state["user_id"])
-    return {"tailored_resume": tailored, "log": _log(state, "[5/6] Resume tailored")}
+    g = tailored.get("grounding", {})
+    status = "grounding OK" if g.get("passed", True) else f"grounding WARNING: {[v['term'] for v in g.get('violations', [])]}"
+    if g.get("retried"):
+        status += " (regenerated once)"
+    return {"tailored_resume": tailored, "log": _log(state, f"[5/7] Resume tailored -- {status}")}
 
 
 def node_ats_optimize(state: AgentState) -> dict:
-    result = optimize_ats(state["tailored_resume"], state["jd"])
-    return {"ats_result": result, "log": _log(state, f"[6/6] ATS score: {result['ats_score']}/100")}
+    # Exclude the grounding report: ATS keyword coverage searches the whole dict as text,
+    # and flagged (unsupported) terms must not count as "found" keywords.
+    resume_for_ats = {k: v for k, v in state["tailored_resume"].items() if k != "grounding"}
+    result = optimize_ats(resume_for_ats, state["jd"])
+    return {"ats_result": result, "log": _log(state, f"[6/7] ATS score: {result['ats_score']}/100")}
 
 
 def node_cover_letter(state: AgentState) -> dict:
@@ -106,8 +114,13 @@ def node_cover_letter(state: AgentState) -> dict:
         state["match_result"],
         company_name=state.get("company_name", "your company"),
         user_id=state["user_id"],
+        candidate_name=state.get("candidate_name", ""),
     )
-    return {"cover_letter_result": result, "log": _log(state, "[7/7] Cover letter generated")}
+    g = result.get("grounding", {})
+    status = "grounding OK" if g.get("passed", True) else f"grounding WARNING: {[v['term'] for v in g.get('violations', [])]}"
+    if g.get("retried"):
+        status += " (regenerated once)"
+    return {"cover_letter_result": result, "log": _log(state, f"[7/7] Cover letter generated -- {status}")}
 
 
 # ---- Build the graph --------------------------------------------------------
@@ -135,7 +148,7 @@ def build_graph():
     return graph.compile()
 
 
-def run_pipeline(resume_path: str, jd_path: str, user_id: str = "default_user", company_name: str = "your company") -> AgentState:
+def run_pipeline(resume_path: str, jd_path: str, user_id: str = "default_user", company_name: str = "your company", candidate_name: str = "") -> AgentState:
     """Convenience entrypoint: run the full AgentHire AI pipeline end-to-end."""
     app = build_graph()
     initial_state: AgentState = {
@@ -143,6 +156,7 @@ def run_pipeline(resume_path: str, jd_path: str, user_id: str = "default_user", 
         "jd_path": jd_path,
         "user_id": user_id,
         "company_name": company_name,
+        "candidate_name": candidate_name,
         "log": [],
     }
     final_state = app.invoke(initial_state)
